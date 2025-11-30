@@ -1,0 +1,220 @@
+---
+title: "MATH 534 Energy Cost Project"
+author: "Harry Rodus"
+date: "2025-11-29"
+output: html_document
+---
+
+library(readr)
+library(readxl)
+library(dplyr)
+library(tidyr)
+library(lubridate)
+library(forecast)
+library(tseries)
+library(ggplot2)
+library(zoo)
+
+# Load Data
+cons_raw <- read_csv("pr_us.csv")
+price_raw <- read_excel("avgprice_annual.xlsx", sheet = 1)
+
+# Inspect
+glimpse(cons_raw)
+glimpse(price_raw)
+
+# Assuming cons_raw has years as columns, and maybe a row for total US (or similar)
+# If multiple rows, filter/select the relevant one. Here we assume only one row.
+
+cons_long <- cons_raw %>%
+  pivot_longer(
+    cols = everything(),
+    names_to = "year",
+    values_to = "consumption"
+  ) %>%
+  mutate(
+    year = as.integer(year),
+    consumption = as.numeric(consumption)
+  ) %>%
+  arrange(year)
+
+# If there are missing or NA values, interpolate or carry forward/backward
+cons_long <- cons_long %>%
+  mutate(consumption = na.locf(consumption, na.rm = FALSE)) %>%
+  mutate(consumption = na.locf(consumption, fromLast = TRUE))
+
+# You will need to rename the columns depending on your sheet — update "year_col" & "price_col"
+price <- price_raw %>%
+  rename(
+    year = 1,         # adjust if the year is not in column 1
+    avg_price = 2     # adjust to the correct price column
+  ) %>%
+  mutate(
+    year = as.integer(year),
+    avg_price = as.numeric(avg_price)
+  ) %>%
+  arrange(year)
+
+# Merge datasets into one
+df <- full_join(cons_long, price, by = "year") %>%
+  arrange(year)
+
+# Optionally inspect
+print(df)
+summary(df)
+
+# Convert to time series objects ----
+start_year <- min(df$year, na.rm = TRUE)
+end_year   <- max(df$year, na.rm = TRUE)
+
+ts_cons <- ts(df$consumption, start = start_year, end = end_year, frequency = 1)
+ts_price <- ts(df$avg_price,       start = start_year, end = end_year, frequency = 1)
+
+# Plot raw series
+par(mfrow = c(2,1))
+plot(ts_cons, main = "US Electricity Consumption", ylab = "Consumption (units)", xlab = "Year")
+plot(ts_price, main = "US Electricity Avg Price",    ylab = "Price ($)",      xlab = "Year")
+par(mfrow = c(1,1))
+
+# For consumption
+adf_cons <- adf.test(ts_cons)
+print(adf_cons)
+# For price
+adf_price <- adf.test(ts_price)
+print(adf_price)
+
+# If p-value > 0.05, series may be non-stationary → difference or transform
+nd_cons <- ndiffs(ts_cons)
+nd_price <- ndiffs(ts_price)
+cat("Recommended differences: consumption =", nd_cons, ", price =", nd_price, "\n")
+
+# Example: difference if needed
+if(nd_cons > 0) {
+  ts_cons_diff <- diff(ts_cons, differences = nd_cons)
+} else {
+  ts_cons_diff <- ts_cons
+}
+if(nd_price > 0) {
+  ts_price_diff <- diff(ts_price, differences = nd_price)
+} else {
+  ts_price_diff <- ts_price
+}
+
+# Optionally log-transform if variance increases over time
+# ts_cons_log  <- log(ts_cons)
+# ts_price_log <- log(ts_price)
+
+# Plot ACF / PACF for differenced series
+par(mfrow = c(2,2))
+acf(ts_cons_diff, main = "ACF of consumption (diff)")
+pacf(ts_cons_diff, main = "PACF of consumption (diff)")
+acf(ts_price_diff, main = "ACF of price (diff)")
+pacf(ts_price_diff, main = "PACF of price (diff)")
+par(mfrow = c(1,1))
+
+# Consumption forecasting model (univariate ARIMA)
+fit_cons <- auto.arima(ts_cons,
+                       stepwise = FALSE,
+                       approximation = FALSE)
+summary(fit_cons)
+checkresiduals(fit_cons)
+
+# Price model — price as a function of consumption (or lagged consumption)
+# Create lagged consumption series (e.g., lag 1 year)
+cons_lag1 <- stats::lag(ts_cons, k = 1)
+# Align: since first lag is NA, drop first year
+price_for_model <- window(ts_price, start = start_year + 1)
+cons_lag1 <- window(cons_lag1, start = start_year + 1)
+
+# Fit ARIMAX: price ~ lagged consumption
+fit_price <- auto.arima(price_for_model,
+                        xreg = cons_lag1,
+                        stepwise = FALSE,
+                        approximation = FALSE)
+summary(fit_price)
+checkresiduals(fit_price)
+
+# Optionally, note & store model diagnostics
+# e.g., AIC, residual diagnostics, Ljung-Box test
+Box.test(residuals(fit_price), lag = 8, type = "Ljung-Box")
+
+# Train on first 80% years, test on last 20%
+n_years <- length(ts_cons)
+train_n <- floor(0.8 * n_years)
+
+cons_train <- window(ts_cons, end = start_year + train_n - 1)
+price_train <- window(ts_price, end = start_year + train_n - 1)
+cons_lag1_train <- stats::lag(cons_train, k = 1)
+
+price_model_train <- window(price_train, start = start_year + 1, end = start_year + train_n - 1)
+
+m_train <- auto.arima(price_model_train, xreg = cons_lag1_train, stepwise = FALSE, approximation = FALSE)
+fc_test <- forecast(m_train,
+                    xreg = cons_lag1_train[(train_n+1):(n_years-1)],
+                    h = (n_years - train_n))
+
+# compare fc_test$mean vs actual price in test set
+print(fc_test)
+plot(fc_test)
+lines(window(price_train, start = start_year + train_n), col = "red")
+
+# Compute basic error metrics
+actual <- window(price_train, start = start_year + train_n)
+pred   <- fc_test$mean
+mae  <- mean(abs(actual - pred), na.rm = TRUE)
+rmse <- sqrt(mean((actual - pred)^2, na.rm = TRUE))
+cat("Back-test MAE:", mae, "  RMSE:", rmse, "\n")
+
+
+# Define forecast horizon
+h_years <- 10
+last_year <- end_year
+
+# Forecast baseline (no extra shock) consumption
+fc_cons_base <- forecast(fit_cons, h = h_years)
+future_years <- (last_year + 1):(last_year + h_years)
+
+# Build a data frame for scenarios
+scenarios <- data.frame(
+  year = future_years,
+  cons_base = as.numeric(fc_cons_base$mean)
+)
+
+# Add scenarios: e.g. moderate / high growth due to new demand (data centers)
+scenarios <- scenarios %>%
+  mutate(
+    cons_dc_low  = cons_base * 1.02,   # +2% demand from data centers
+    cons_dc_med  = cons_base * 1.05,   # +5%
+    cons_dc_high = cons_base * 1.10    # +10%
+  )
+
+# For each scenario, forecast prices
+get_price_forecast <- function(cons_vector) {
+  # we need lagged consumption (lag = 1 year). So prepend last known actual cons.
+  cons_full <- c(as.numeric(ts_cons[length(ts_cons)]), cons_vector)
+  cons_lag  <- cons_full[1:(length(cons_full)-1)]
+  forecast(fit_price,
+           xreg = cons_lag,
+           h = length(cons_vector))
+}
+
+price_fc_base <- get_price_forecast(scenarios$cons_base)
+price_fc_low  <- get_price_forecast(scenarios$cons_dc_low)
+price_fc_med  <- get_price_forecast(scenarios$cons_dc_med)
+price_fc_high<- get_price_forecast(scenarios$cons_dc_high)
+
+# Combine into a data frame for plotting
+df_fc <- data.frame(
+  year = future_years,
+  price_base = as.numeric(price_fc_base$mean),
+  price_low  = as.numeric(price_fc_low$mean),
+  price_med  = as.numeric(price_fc_med$mean),
+  price_high = as.numeric(price_fc_high$mean)
+)
+
+df_fc_long <- df_fc %>%
+  pivot_longer(cols = -year,
+               names_to = "scenario",
+               values_to = "price")
+
+ggplot(df_fc_long
